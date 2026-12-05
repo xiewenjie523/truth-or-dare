@@ -968,7 +968,7 @@ function reduce(room, playerId, action, presence) {
 }
 
 /* ===================== 中继传输层（公共 MQTT，多端点冗余） ===================== */
-const BUILD = 'v2.5 · 断线时间线';
+const BUILD = 'v2.6 · 会话保持补发';
 /* 端点阶梯：wss（加密，8084/8884/8081）+ ws（明文，8083/8000/8080）。
    手机网络常只放行一部分高位端口，能连上任意一个就能玩。
    页面用 https 托管时浏览器会拦明文 ws，所以那时自动剔除。 */
@@ -1147,10 +1147,13 @@ function connectOne(L) {
     // pid 标识身份，session 区分页面实例：同一账号开两个标签不会互相踢下线
     clientId: 'td2_' + (S.pid || uid()) + '_' + S.session + '_' + L.idx,
     keepalive: 30,          // 手机端 30s 一次心跳，后台被冻结时也能较快恢复
-    clean: true,
+    // 保留会话（clean=false）：断线期间 broker 会把错过的 QoS1 消息替我们存着，
+    // 重连后补发。手机网络频繁掉线时，这是"消息不丢"的关键。
+    clean: false,
     reconnectPeriod: 1500,   // 断线后 1.5s 重连，手机上恢复更快
     connectTimeout: 15000,
     reschedulePings: true,
+    resubscribe: false,      // 会话持久化，重连不必重复订阅
     queueQoSZero: true,
     // 遗嘱消息：进程被强杀/断网时 broker 会替我们广播离线
     will: {
@@ -1163,8 +1166,10 @@ function connectOne(L) {
   L.client = client;
 
   client.on('connect', () => {
+    const gap = L.lastRx ? Date.now() - L.lastRx : 0;
     L.connected = true;
     L.lastRx = Date.now();
+    if (gap > 6000) logEvent(L.name + ' 断了 ' + Math.round(gap / 1000) + 's');
     updateConnUI();
     client.subscribe([
       t(S.code, 'state'), t(S.code, 'act'), t(S.code, 'hello'), t(S.code, 'presence/+')
