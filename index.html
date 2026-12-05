@@ -578,6 +578,24 @@ input::placeholder { color: #6f688a; }
 .diag .diag-btns .btn { flex: 1; }
 
 
+/* 首页：本机聊天记录入口 + 记录弹层 */
+.home-links { display: flex; gap: 10px; justify-content: center; margin: 12px 0 6px; }
+.btn.small { min-height: 38px; padding: 7px 15px; font-size: 13px; border-radius: 10px; }
+.hist-modal {
+  position: fixed; inset: 0; z-index: 60; background: rgba(8,6,16,.82);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 18px 12px 40px; overflow-y: auto; -webkit-overflow-scrolling: touch;
+}
+.hist-modal .sheet {
+  width: 100%; max-width: 560px; background: var(--panel);
+  border: 1px solid rgba(255,255,255,.08); border-radius: 16px; padding: 16px;
+}
+.hist-modal h2 { font-size: 15px; margin: 0 0 4px; display: flex; justify-content: space-between; align-items: center; }
+.hist-modal .sub { font-size: 12px; color: var(--muted); margin-bottom: 12px; line-height: 1.6; }
+.hist-modal .roomhead { font-size: 13px; font-weight: 600; margin: 14px 0 6px; color: #cfc6ee; }
+.hist-modal .actions { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.hist-modal .empty { color: var(--muted); font-size: 13px; line-height: 1.7; padding: 10px 0; }
+
 </style>
 </head>
 <body>
@@ -602,6 +620,10 @@ input::placeholder { color: #6f688a; }
     </div>
 
     <p id="homeMsg" class="home-msg"></p>
+
+    <div class="home-links">
+      <button id="localHistOpen" class="btn ghost small">本机聊天记录</button>
+    </div>
 
     <ul class="tips">
       <li>把这个文件发给好友，两人各自打开，输入同一个 5 位房间号</li>
@@ -968,7 +990,7 @@ function reduce(room, playerId, action, presence) {
 }
 
 /* ===================== 中继传输层（公共 MQTT，多端点冗余） ===================== */
-const BUILD = 'v2.6 · 会话保持补发';
+const BUILD = 'v2.8 · 记录导出';
 /* 端点阶梯：wss（加密，8084/8884/8081）+ ws（明文，8083/8000/8080）。
    手机网络常只放行一部分高位端口，能连上任意一个就能玩。
    页面用 https 托管时浏览器会拦明文 ws，所以那时自动剔除。 */
@@ -2046,8 +2068,280 @@ function showFull(data) {
   leaveToHome('房间已满（最多 2 人）');
 }
 
+/** 扫描本机所有房间的聊天记录（localStorage 里的 td2:hist:<房间号>） */
+function readAllLocalHist() {
+  const out = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i) || '';
+    if (k.indexOf('td2:hist:') !== 0) continue;
+    const code = k.slice('td2:hist:'.length);
+    let obj = {};
+    try { obj = JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch (e) { obj = {}; }
+    const items = Object.values(obj).sort((a, b) => (a.endedAt || 0) - (b.endedAt || 0));
+    if (!items.length) continue;
+    out.push({ code, items });
+  }
+  out.sort((a, b) => {
+    const la = a.items[a.items.length - 1].endedAt || 0;
+    const lb = b.items[b.items.length - 1].endedAt || 0;
+    return lb - la;
+  });
+  return out;
+}
+
+function localHistText(rooms) {
+  const lines = [];
+  rooms.forEach((r) => {
+    lines.push('房间 ' + r.code + '（' + r.items.length + ' 轮）');
+    r.items.forEach((it) => {
+      const when = it.endedAt ? new Date(it.endedAt).toLocaleString() : '';
+      lines.push('  第 ' + it.round + ' 轮 · ' + (it.kind === 'truth' ? '真心话' : '大冒险') +
+        ' · ' + (it.question || '（无题目）') + (when ? ' · ' + when : ''));
+      (it.messages || []).forEach((m) => {
+        lines.push('    ' + (m.authorName || '某人') + '：' + m.text);
+      });
+    });
+    lines.push('');
+  });
+  return lines.join('\n');
+}
+
+function openLocalHist() {
+  const rooms = readAllLocalHist();
+  const modal = el('div', 'hist-modal');
+  const sheet = el('div', 'sheet');
+  const h2 = el('h2');
+  h2.appendChild(el('span', null, '本机聊天记录'));
+  const closeBtn = el('button', 'btn ghost small', '关闭');
+  h2.appendChild(closeBtn);
+  sheet.appendChild(h2);
+  sheet.appendChild(el('div', 'sub',
+    '存在这台设备的浏览器里（localStorage），不会上传到服务器。' +
+    '换浏览器、清缓存、或从本地文件切到网页打开，记录都不互通。'));
+
+  if (!rooms.length) {
+    sheet.appendChild(el('div', 'empty',
+      '本机还没有保存过任何记录。\n' +
+      '记录会在「一轮结束（双方都点此轮结束）」之后才写入，正在进行的这一轮不落盘。'));
+  } else {
+    rooms.forEach((r) => {
+      const when = r.items[r.items.length - 1].endedAt;
+      sheet.appendChild(el('div', 'roomhead',
+        '房间 ' + r.code + ' · ' + r.items.length + ' 轮' +
+        (when ? ' · ' + new Date(when).toLocaleDateString() : '')));
+      r.items.forEach((it) => {
+        const key = 'local-' + r.code + '-' + (it.key || it.round + '-' + it.endedAt);
+        const fold = el('div', 'fold' + (S.histOpen[key] ? ' open' : ''));
+        const btn = el('button');
+        btn.appendChild(el('span', 'tag ' + it.kind, it.kind === 'truth' ? '真心话' : '大冒险'));
+        btn.appendChild(el('span', 'q', it.question || '（无题目）'));
+        btn.appendChild(el('span', 'caret', '▶'));
+        btn.addEventListener('click', () => {
+          S.histOpen[key] = !S.histOpen[key];
+          fold.classList.toggle('open');
+        });
+        fold.appendChild(btn);
+        const body = el('div', 'body');
+        body.appendChild(el('div', 'qfull', '第 ' + it.round + ' 轮 · ' + (it.question || '（无题目）')));
+        const log = el('div', 'log');
+        if (!it.messages || !it.messages.length) {
+          log.appendChild(el('div', 'empty', '这一轮没有聊天记录'));
+        } else {
+          it.messages.forEach((m) => {
+            const row = el('div', 'row');
+            row.appendChild(el('b', null, (m.authorName || '某人') + '：'));
+            row.appendChild(document.createTextNode(m.text));
+            log.appendChild(row);
+          });
+        }
+        body.appendChild(log);
+        if (it.endedAt) body.appendChild(el('div', 'time', new Date(it.endedAt).toLocaleString()));
+        fold.appendChild(body);
+        sheet.appendChild(fold);
+      });
+    });
+  }
+
+  const actions = el('div', 'actions');
+  if (rooms.length) {
+    const docBtn = el('button', 'btn primary small', '导出 Word');
+    docBtn.addEventListener('click', () => { exportRoomHist('doc', rooms); });
+    actions.appendChild(docBtn);
+    const txtBtn = el('button', 'btn ghost small', '导出 TXT');
+    txtBtn.addEventListener('click', () => { exportRoomHist('txt', rooms); });
+    actions.appendChild(txtBtn);
+    const clearBtn = el('button', 'btn ghost small', '清空本机记录');
+    clearBtn.addEventListener('click', () => {
+      if (!confirm('确定清空本机所有房间的聊天记录？此操作不可恢复。')) return;
+      rooms.forEach((r) => { try { localStorage.removeItem('td2:hist:' + r.code); } catch (e) {} });
+      S.localHist = {};
+      modal.remove();
+      toast('本机记录已清空');
+    });
+    actions.appendChild(clearBtn);
+  }
+  sheet.appendChild(actions);
+  modal.appendChild(sheet);
+
+  const close = () => modal.remove();
+  closeBtn.addEventListener('click', close);
+  modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+  document.body.appendChild(modal);
+}
+
+/** 当前房间里能拿到的全部记录（本机已有的 + 房间快照里的），按时间排序 */
+function currentRoomHistory() {
+  const merged = {};
+  Object.keys(S.localHist || {}).forEach((k) => { merged[k] = S.localHist[k]; });
+  const snapHist = (S.snap && S.snap.history) || [];
+  snapHist.forEach((h) => {
+    const key = h.key || (h.round + '-' + h.endedAt);
+    merged[key] = Object.assign({}, h, { key });
+  });
+  const items = Object.values(merged).sort((a, b) => (a.endedAt || 0) - (b.endedAt || 0));
+  if (!items.length) return [];
+  return [{ code: S.code || '', items }];
+}
+
+/** 纯文本版：无颜色，用【名字】前缀区分发送方 */
+function histToTxt(rooms) {
+  const lines = [];
+  lines.push('真心话大冒险 · 聊天记录');
+  lines.push('导出时间：' + new Date().toLocaleString());
+  lines.push('');
+  rooms.forEach((r) => {
+    lines.push('════════ 房间 ' + r.code + ' · 共 ' + r.items.length + ' 轮 ════════');
+    r.items.forEach((it) => {
+      lines.push('');
+      lines.push('【第 ' + it.round + ' 轮】' + (it.kind === 'truth' ? '真心话' : '大冒险') +
+        (it.endedAt ? '　' + new Date(it.endedAt).toLocaleString() : ''));
+      lines.push('题目：' + (it.question || '（无题目）'));
+      lines.push('────────────────────────');
+      if (!it.messages || !it.messages.length) {
+        lines.push('（这一轮没有聊天记录）');
+      } else {
+        it.messages.forEach((m) => {
+          lines.push('【' + (m.authorName || '某人') + '】' + m.text);
+        });
+      }
+    });
+    lines.push('');
+  });
+  return lines.join('\r\n');
+}
+
+// 两名玩家用两组明显不同的底色（发送方一眼分清）
+const WHO_STYLES = [
+  { bg: '#E3F2FD', fg: '#0D47A1' },
+  { bg: '#FFF3E0', fg: '#B23C00' },
+  { bg: '#EDE7F6', fg: '#4527A0' }
+];
+
+/** Word 兼容版（.doc，HTML 内核）：每条发言独立底色，手机/电脑都能打开 */
+function histToWordHtml(rooms) {
+  const colorOf = {};
+  const pick = (name) => {
+    if (!(name in colorOf)) colorOf[name] = Object.keys(colorOf).length % WHO_STYLES.length;
+    return WHO_STYLES[colorOf[name]];
+  };
+  const esc = (s) => String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const parts = [];
+  parts.push('<html xmlns:o="urn:schemas-microsoft-com:office:office" ' +
+    'xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">');
+  parts.push('<head><meta charset="utf-8"><title>真心话大冒险聊天记录</title>');
+  parts.push('<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View>' +
+    '<w:Zoom>100</w:Zoom></w:WordDocument></xml><![endif]-->');
+  parts.push('<style>');
+  parts.push('@page { size: A4; margin: 2cm; }');
+  parts.push('body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 11pt; color: #222; }');
+  parts.push('h1 { font-size: 18pt; margin: 0 0 6pt; }');
+  parts.push('h2 { font-size: 13pt; margin: 16pt 0 4pt; color: #333; }');
+  parts.push('.meta { color: #777; font-size: 9.5pt; margin-bottom: 10pt; }');
+  parts.push('.q { background: #F5F5F5; padding: 8pt; margin: 6pt 0 8pt; border-left: 3pt solid #999; }');
+  parts.push('table { border-collapse: collapse; width: 100%; margin-bottom: 4pt; }');
+  parts.push('td { padding: 7pt 9pt; border: 1px solid #D0D0D0; vertical-align: top; }');
+  parts.push('td.who { width: 80pt; font-weight: bold; white-space: nowrap; }');
+  parts.push('</style></head><body>');
+  parts.push('<h1>真心话大冒险 · 聊天记录</h1>');
+  parts.push('<div class="meta">导出时间：' + esc(new Date().toLocaleString()) + '</div>');
+
+  rooms.forEach((r) => {
+    parts.push('<h2>房间 ' + esc(r.code) + ' · 共 ' + r.items.length + ' 轮</h2>');
+    r.items.forEach((it) => {
+      parts.push('<h2>第 ' + it.round + ' 轮 · ' + (it.kind === 'truth' ? '真心话' : '大冒险') +
+        (it.endedAt ? ' · ' + esc(new Date(it.endedAt).toLocaleString()) : '') + '</h2>');
+      parts.push('<div class="q">题目：' + esc(it.question || '（无题目）') + '</div>');
+      if (!it.messages || !it.messages.length) {
+        parts.push('<div class="meta">（这一轮没有聊天记录）</div>');
+      } else {
+        it.messages.forEach((m) => {
+          const c = pick(m.authorName || '某人');
+          parts.push('<table><tr>' +
+            '<td class="who" style="background:' + c.bg + ';color:' + c.fg + '">' + esc(m.authorName || '某人') + '</td>' +
+            '<td style="background:' + c.bg + '">' + esc(m.text) + '</td>' +
+            '</tr></table>');
+        });
+      }
+    });
+  });
+  parts.push('</body></html>');
+  return parts.join('\r\n');
+}
+
+function downloadFile(filename, mime, content) {
+  try {
+    const blob = new Blob(['\ufeff' + content], { type: mime + ';charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { try { a.remove(); URL.revokeObjectURL(url); } catch (e) {} }, 1500);
+    return true;
+  } catch (e) {
+    toast('保存失败：' + (e && e.message ? e.message : '浏览器不支持'));
+    return false;
+  }
+}
+
+function exportRoomHist(fmt, rooms) {
+  const list = rooms || currentRoomHistory();
+  if (!list.length) { toast('还没有可保存的记录（要先完成至少一轮）'); return false; }
+  const code = (list[0].code || 'room').toUpperCase();
+  const base = '真心话大冒险聊天记录-' + code;
+  if (fmt === 'doc') return downloadFile(base + '.doc', 'application/msword', histToWordHtml(list));
+  return downloadFile(base + '.txt', 'text/plain', histToTxt(list));
+}
+
+/** 通用确认弹层（替代 confirm，可放多个按钮） */
+function showChoice(title, sub, buttons) {
+  const modal = el('div', 'hist-modal');
+  const sheet = el('div', 'sheet');
+  sheet.appendChild(el('h2', null, title));
+  if (sub) sheet.appendChild(el('div', 'sub', sub));
+  const actions = el('div', 'actions');
+  buttons.forEach((b) => {
+    const btn = el('button', 'btn ' + (b.cls || 'ghost') + ' small', b.label);
+    btn.addEventListener('click', () => {
+      modal.remove();
+      if (b.onClick) b.onClick();
+    });
+    actions.appendChild(btn);
+  });
+  sheet.appendChild(actions);
+  modal.appendChild(sheet);
+  document.body.appendChild(modal);
+  return modal;
+}
+
 function bindAll() {
   $('#nameInput').value = S.name;
+  const lho = $('#localHistOpen');
+  if (lho) lho.addEventListener('click', openLocalHist);
   $('#nameInput').addEventListener('input', (e) => {
     S.name = e.target.value.trim();
     localStorage.setItem('td2:name', S.name);
@@ -2074,8 +2368,20 @@ function bindAll() {
   });
 
   $('#leaveBtn').addEventListener('click', () => {
-    if (!confirm('确定退出房间？（聊天记录已保存在本机）')) return;
-    leaveToHome('');
+    const list = currentRoomHistory();
+    if (!list.length) {
+      if (!confirm('确定退出房间？（还没有完成的轮次，没有记录可保存）')) return;
+      leaveToHome('');
+      return;
+    }
+    showChoice('退出前要保存聊天记录吗？',
+      '共 ' + list[0].items.length + ' 轮记录。Word 版每个人的发言用不同底色区分，手机和电脑都能打开。',
+      [
+        { label: '保存 Word 并退出', cls: 'primary', onClick: () => { exportRoomHist('doc', list); setTimeout(() => leaveToHome(''), 400); } },
+        { label: '保存 TXT 并退出', cls: 'ghost', onClick: () => { exportRoomHist('txt', list); setTimeout(() => leaveToHome(''), 400); } },
+        { label: '不保存，直接退出', cls: 'ghost', onClick: () => leaveToHome('') },
+        { label: '取消', cls: 'ghost', onClick: () => {} }
+      ]);
   });
 
   window.addEventListener('pagehide', () => { try { publishPresence('0'); } catch (e) {} });
