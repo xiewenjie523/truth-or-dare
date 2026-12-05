@@ -1,0 +1,13 @@
+{
+  "name": "truth-or-dare-codespaces",
+  "version": "1.0.0",
+  "private": true,
+  "description": "真心话大冒险 · 联机版（Node 零依赖，SSE 实时同步；用于 GitHub Codespaces）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

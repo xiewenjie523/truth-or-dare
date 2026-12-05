@@ -1,0 +1,23 @@
+{
+  "name": "真心话大冒险 · 联机版",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:20",
+
+  // 容器启动后自动把服务拉起来（重启 Codespace 也会自动跑）
+  "postStartCommand": "pkill -f 'node server.js' || true; nohup node server.js > /tmp/td-server.log 2>&1 & sleep 1; echo '服务已启动 → http://127.0.0.1:5178'",
+
+  // 把 5178 端口转发出去，并设为 public（好友无需登录 GitHub 就能打开）
+  "forwardPorts": [5178],
+  "portsAttributes": {
+    "5178": {
+      "label": "真心话大冒险",
+      "visibility": "public",
+      "onAutoForward": "notify"
+    }
+  },
+
+  "customizations": {
+    "vscode": {
+      "extensions": []
+    }
+  }
+}
