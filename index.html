@@ -968,7 +968,7 @@ function reduce(room, playerId, action, presence) {
 }
 
 /* ===================== 中继传输层（公共 MQTT，多端点冗余） ===================== */
-const BUILD = 'v2.4 · 手机网络加固';
+const BUILD = 'v2.5 · 断线时间线';
 /* 端点阶梯：wss（加密，8084/8884/8081）+ ws（明文，8083/8000/8080）。
    手机网络常只放行一部分高位端口，能连上任意一个就能玩。
    页面用 https 托管时浏览器会拦明文 ws，所以那时自动剔除。 */
@@ -1001,6 +1001,9 @@ const S = {
   snap: null,
   sig: '',
   lastStateTs: 0,
+  events: [],          // 连接事件时间线（诊断"时不时断开"用）
+  lastUp: 0,
+  t0: Date.now(),
   joinedAt: 0,
   chatDraft: '',
   customDraft: '',
@@ -1023,9 +1026,20 @@ function connSummary() {
   return up + '/' + BROKERS.length;
 }
 
+/** 记录一条连接事件（保留最近 20 条） */
+function logEvent(text) {
+  S.events.push({ t: Date.now(), text });
+  if (S.events.length > 20) S.events.shift();
+  if (S.diagOpen) renderDiag();
+}
+
 function updateConnUI() {
   if (!S.code) { setConn('未连接', false); return; }
   const up = S.links.filter((L) => L.connected).length;
+  // 记录"全部断开 / 恢复"的时刻，供诊断面板看清断了多久、隔多久断一次
+  if (up === 0 && S.lastUp > 0) logEvent('全部断开');
+  if (up > 0 && S.lastUp === 0) logEvent('恢复 ' + up + ' 条');
+  S.lastUp = up;
   if (up === 0) {
     // 手机上偶发一瞬全断很常见，先给 2.5 秒自愈窗口，避免状态灯乱闪
     if (!S.zeroSince) S.zeroSince = Date.now();
@@ -1056,12 +1070,15 @@ function renderDiag() {
     return '<div class="row"><b>' + name + '</b><span class="' + (L.connected ? 'ok' : 'bad') + '">' +
       (L.connected ? '在线' : '断开') + '</span><span>' + age + '</span></div>' + err;
   }).join('');
+  const recent = S.events.slice(-6).map((e) =>
+    '<div class="row"><span>' + Math.round((e.t - S.t0) / 1000) + 's</span><span>' + e.text + '</span></div>').join('');
   box.innerHTML =
     lines +
     '<div class="row" style="margin-top:6px"><b>房间</b><span>' + (S.code || '-') + ' · ' +
       (S.role === 'host' ? '房主' : '客人') + '</span></div>' +
     '<div class="row"><b>版本</b><span>' + BUILD + '</span></div>' +
     '<div class="row"><b>页面来源</b><span>' + (location.protocol === 'file:' ? '本地文件 file://' : '网页') + '</span></div>' +
+    (recent ? '<div class="row" style="margin-top:6px"><b>最近事件</b><span></span></div>' + recent : '') +
     '<div class="diag-btns">' +
       '<button class="btn mini" id="diagCopy">复制诊断</button>' +
       '<button class="btn mini primary" id="diagReconnect">强制重连</button>' +
@@ -1083,6 +1100,7 @@ function diagText() {
     '(' + (L.lastRx ? Math.round((now - L.lastRx) / 1000) + 's' : '-') +
     (L.lastErr ? ' ' + L.lastErr : '') + ')').join(' | ');
   const peer = S.snap ? S.snap.players.find((p) => p.id !== S.pid) : null;
+  const evts = S.events.map((e) => Math.round((e.t - S.t0) / 1000) + 's ' + e.text).join(' ; ');
   return [
     '构建=' + BUILD,
     '房间=' + (S.code || '-'),
@@ -1090,6 +1108,8 @@ function diagText() {
     '端点=' + links,
     '对方在线=' + (peer ? (peer.online !== false ? '是' : '否') : '无'),
     '页面可见=' + (document.visibilityState === 'visible' ? '是' : '否'),
+    '在线时长=' + Math.round((now - S.t0) / 1000) + 's',
+    '事件=' + (evts || '无'),
     '来源=' + location.protocol,
     'UA=' + navigator.userAgent.slice(0, 90)
   ].join('\n');
@@ -2065,18 +2085,22 @@ function bindAll() {
 
   // 手机锁屏/切后台常被浏览器冻结 WebSocket，回到页面立刻检查并重连
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible' || !S.code) return;
+    if (!S.code) return;
+    logEvent(document.visibilityState === 'visible' ? '切到前台' : '切到后台');
+    if (document.visibilityState !== 'visible') return;
     reviveLinks(0);
   });
 
   // 网络切换（WiFi ↔ 移动数据、飞行模式恢复）：立刻重建全部链路
   window.addEventListener('online', () => {
     if (!S.code) return;
+    logEvent('网络事件 online');
     toast('网络已恢复，正在重连…');
     reviveLinks(0);
   });
   window.addEventListener('offline', () => {
     if (!S.code) return;
+    logEvent('网络事件 offline');
     setConn('手机网络已断开，等待恢复…', false);
   });
 
