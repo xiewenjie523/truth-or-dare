@@ -1,0 +1,13 @@
+# Render.com 部署蓝图（免费 Web Service）
+# 用 Render 控制台 New → Blueprint 选中本仓库即可自动读取本文件
+services:
+  - type: web
+    name: truth-or-dare
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
