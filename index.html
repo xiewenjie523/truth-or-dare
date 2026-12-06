@@ -3426,7 +3426,7 @@ function reviveLinks(idleMs) {
 (function boot() {
   bindAll();
   const tag = $('#buildTag');
-  if (tag) tag.textContent = '构建 ' + BUILD + ' · ' + BROKERS.length + ' 台中继 + HTTP 备用通道';
+  if (tag) tag.textContent = '构建 ' + BUILD + ' · ' + BROKERS.length + ' 端点冗余中继';
   // 微信/QQ 内置浏览器打开本地文件时常禁止联网，直接说清楚
   if (/MicroMessenger|QQ\//.test(navigator.userAgent)) {
     homeMsg('提示：当前是微信/QQ 内置浏览器。若一直连不上，点右上角「…」→ 用系统浏览器打开本页面。');
