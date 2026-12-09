@@ -1970,7 +1970,7 @@ function reduce(room, playerId, action, presence) {
 }
 
 /* ===================== 中继传输层（公共 MQTT，多端点冗余） ===================== */
-const BUILD = 'v3.2 · 滚动不跳+断线补发+极速重连';
+const BUILD = 'v3.3 · 补发确认机制+滚动不跳';
 /* 端点阶梯：wss（加密，8084/8884/8081）+ ws（明文，8083/8000/8080）。
    手机网络常只放行一部分高位端口，能连上任意一个就能玩。
    页面用 https 托管时浏览器会拦明文 ws，所以那时自动剔除。 */
@@ -2001,6 +2001,8 @@ const S = {
   offlineTimers: {},
   seenActs: {},
   queue: [],           // 中继断开期间暂存的操作，恢复后自动补发
+  lastSeq: 0,          // 收到的最新权威状态序号（用于确认补发已生效）
+  roomSeq: 0,          // 房主侧状态序号计数
   hadUp: false,        // 是否曾经连通：用来区分首次连接中和断开重连中
   snap: null,
   sig: '',
@@ -2162,7 +2164,7 @@ function connectOne(L) {
     // 保留会话（clean=false）：断线期间 broker 会把错过的 QoS1 消息替我们存着，
     // 重连后补发。手机网络频繁掉线时，这是"消息不丢"的关键。
     clean: false,
-    reconnectPeriod: 800,    // 断线后 0.8s 重连：手机上恢复更快
+    reconnectPeriod: 500,    // 断线后 0.5s 重连：手机上恢复更快
     connectTimeout: 10000,
     reschedulePings: true,
     resubscribe: false,      // 会话持久化，重连不必重复订阅
@@ -2189,7 +2191,7 @@ function connectOne(L) {
     publishPresence('1');
     if (S.role === 'host') publishState();
     else if (S.role === 'guest') publishHello();
-    flushQueue();   // 断线期间暂存的操作，一连上就补发
+    flushQueue(true);   // 断线期间暂存的操作，一连上立刻补发（忽略重发间隔）
   });
 
   client.on('close', () => {
@@ -2314,6 +2316,7 @@ function publishState() {
     messages: st.messages, endVotes: st.endVotes, notice: st.notice,
     bank: { truth: S.room.bank.truth.length, dare: S.room.bank.dare.length },
     history: S.room.history,
+    seq: (S.roomSeq = (S.roomSeq || 0) + 1),   // 房主侧递增序号：给客人确认"补发已被处理"，不受两端时钟差影响
     ts: Date.now()
   };
   publishAll(t(S.code, 'state'), JSON.stringify(snap), { retain: true, qos: 1 });
@@ -2334,27 +2337,59 @@ function publishAct(action) {
   if (!S.code) return;
   // nonce 只生成一次：补发时保持同一个 n，房主按 n 去重，不会重复生效
   const payload = JSON.stringify({ id: S.pid, action, n: uid() });
-  const sent = publishAll(t(S.code, 'act'), payload, { qos: 1 });
+  const item = { topic: t(S.code, 'act'), payload, at: Date.now(), tries: 0, sentAt: 0, seq: S.lastSeq || 0 };
+  const sent = publishAll(item.topic, item.payload, { qos: 1 });
+  if (sent) { item.sentAt = Date.now(); item.tries = 1; }
+  if (!S.queue.length) logEvent('操作已发出（' + (action.type || '') + '）');
   if (!sent) {
-    if (S.queue.length >= 30) S.queue.shift();
-    S.queue.push({ topic: t(S.code, 'act'), payload, at: Date.now() });
+    logEvent('中继断开，操作进入暂存（' + (action.type || '') + '）');
     toast('中继暂断，操作已暂存，连上后自动发送');
+    updateConnUI();
+  }
+  // 无论首次是否发出，都先挂在队列里：确认对方处理过再撤销，避免"发出去却丢了"
+  if (S.queue.length >= 30) S.queue.shift();
+  S.queue.push(item);
+}
+
+/**
+ * 把队列里的操作补发出去。
+ * 关键点：发出去不等于对方收到，所以用同一 nonce 每次间隔 1.5s 重发，
+ * 直到收到时间戳晚于入队时刻的权威状态（说明房主已经处理过了）。
+ */
+const FLUSH_RETRY_MS = 1500;
+const FLUSH_MAX_TRIES = 12;      // 1.5s × 12 ≈ 18 秒内一直重试
+function flushQueue(force) {
+  if (!S.code || !S.queue.length) return;
+  if (!isConnected()) return;
+  const now = Date.now();
+  let sent = 0;
+  S.queue = S.queue.filter((item) => {
+    if (item.tries >= FLUSH_MAX_TRIES) {
+      logEvent('补发放弃（' + item.tries + ' 次未确认）');
+      return false;
+    }
+    // 刚连上（force）：立刻发，不等重发间隔；平时按 1.5s 间隔重发
+    if (!force && item.sentAt && now - item.sentAt < FLUSH_RETRY_MS) return true;
+    const n = publishAll(item.topic, item.payload, { qos: 1 });
+    if (!n) return true;                                                  // 这条链路又断了，留着
+    item.sentAt = now;
+    item.tries++;
+    sent++;
+    return true;
+  });
+  if (sent) {
+    logEvent('补发 ' + sent + ' 条暂存操作');
     updateConnUI();
   }
 }
 
-/** 中继恢复后，把断线期间暂存的操作按顺序补发出去 */
-function flushQueue() {
-  if (!S.queue.length || !S.code) return;
-  let n = 0;
-  while (S.queue.length) {
-    const item = S.queue[0];
-    if (!publishAll(item.topic, item.payload, { qos: 1 })) break;
-    S.queue.shift();
-    n++;
-  }
-  if (n) {
-    toast('已补发 ' + n + ' 条暂存操作');
+/** 收到权威状态：序号晚于入队时的序号，说明房主已处理，可以把暂存的撤掉 */
+function ackQueue(seq) {
+  if (!S.queue.length || !seq) return;
+  const before = S.queue.length;
+  S.queue = S.queue.filter((item) => (item.seq || 0) >= seq);
+  if (S.queue.length !== before) {
+    logEvent('补发已确认，队列清空');
     updateConnUI();
   }
 }
@@ -2445,6 +2480,11 @@ function applySnapshot(snap) {
   // 8 个端点里偏慢的那个可能把几秒前的 retained 快照送过来，别让界面往回跳
   if (snap.ts && S.lastStateTs && snap.ts < S.lastStateTs) return;
   if (snap.ts) S.lastStateTs = snap.ts;
+  // 权威状态序号比入队时更新 → 说明房主已经处理过暂存的操作，可以停止重发
+  if (typeof snap.seq === 'number') {
+    if (!S.lastSeq || snap.seq > S.lastSeq) S.lastSeq = snap.seq;
+    ackQueue(S.lastSeq);
+  }
   const merged = Object.assign({}, snap, {
     me: { id: S.pid, name: myName() },
     players: (snap.players || []).map((p) => ({
@@ -3040,6 +3080,7 @@ function enterRoom() {
   connectAll();
   startWatchdog();
   startHeartbeat();
+  startQueuePump();
 }
 
 function leaveToHome(msg) {
@@ -3049,6 +3090,7 @@ function leaveToHome(msg) {
   S.blockedWarned = false;
   if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
   if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+  if (queueTimer) { clearInterval(queueTimer); queueTimer = null; }
   Object.keys(S.offlineTimers).forEach((k) => clearTimeout(S.offlineTimers[k]));
   S.offlineTimers = {};
   try { localStorage.removeItem('td2:hostroom'); } catch (e) {}
@@ -3059,6 +3101,8 @@ function leaveToHome(msg) {
   S.presence = {};
   S.seenActs = {};
   S.queue = [];
+  S.lastSeq = 0;
+  S.roomSeq = 0;
   $('#room').classList.add('hidden');
   $('#home').classList.remove('hidden');
   updateConnUI();
@@ -3086,6 +3130,15 @@ function tryResumeHost() {
 
 let hbTimer = null;
 let hbTick = 0;
+/* 补发泵：0.7 秒一次，链路一恢复就能立刻把暂存操作推出去（重发间隔由 flushQueue 内部控制） */
+let queueTimer = null;
+function startQueuePump() {
+  if (queueTimer) clearInterval(queueTimer);
+  queueTimer = setInterval(() => {
+    if (!S.code || !S.queue.length) return;
+    flushQueue();
+  }, 400);
+}
 function startHeartbeat() {
   if (hbTimer) clearInterval(hbTimer);
   hbTick = 0;
