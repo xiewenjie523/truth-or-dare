@@ -381,7 +381,10 @@ input::placeholder { color: #6f688a; }
   min-height: 130px;
   max-height: 46dvh;
   overflow-y: auto;
-  scroll-behavior: smooth;
+  /* 不要平滑滚动：每次赋值都播动画，看起来就像"从顶部往下翻" */
+  scroll-behavior: auto;
+  /* 新内容插入时不要让浏览器自作主张挪位置 */
+  overflow-anchor: none;
   -webkit-overflow-scrolling: touch;
 }
 .chat-empty { color: #6f688a; font-size: 12.5px; text-align: center; padding: 18px 0; }
@@ -1820,7 +1823,8 @@ function reduce(room, playerId, action, presence) {
   const fail = (error) => ({ ok: false, error });
   const onlineOf = (id) => {
     const r = (presence || {})[id];
-    return !!(r && r.v && Date.now() - r.ts < 90000);
+    // 判定门槛比界面显示（25s）宽松一点：避免心跳稍微迟到就误拒一个合法操作
+    return !!(r && r.v && Date.now() - r.ts < 40000);
   };
   const bothOnline = room.players.length === 2 && room.players.every((p) => onlineOf(p.id));
   const need2 = room.players.length < 2 ? '等待对方加入房间…'
@@ -1966,7 +1970,7 @@ function reduce(room, playerId, action, presence) {
 }
 
 /* ===================== 中继传输层（公共 MQTT，多端点冗余） ===================== */
-const BUILD = 'v2.9 · 千题题库';
+const BUILD = 'v3.2 · 滚动不跳+断线补发+极速重连';
 /* 端点阶梯：wss（加密，8084/8884/8081）+ ws（明文，8083/8000/8080）。
    手机网络常只放行一部分高位端口，能连上任意一个就能玩。
    页面用 https 托管时浏览器会拦明文 ws，所以那时自动剔除。 */
@@ -1996,6 +2000,8 @@ const S = {
   presence: {},        // id -> { v, ts }
   offlineTimers: {},
   seenActs: {},
+  queue: [],           // 中继断开期间暂存的操作，恢复后自动补发
+  hadUp: false,        // 是否曾经连通：用来区分首次连接中和断开重连中
   snap: null,
   sig: '',
   lastStateTs: 0,
@@ -2039,18 +2045,21 @@ function updateConnUI() {
   if (up > 0 && S.lastUp === 0) logEvent('恢复 ' + up + ' 条');
   S.lastUp = up;
   if (up === 0) {
-    // 手机上偶发一瞬全断很常见，先给 2.5 秒自愈窗口，避免状态灯乱闪
-    if (!S.zeroSince) S.zeroSince = Date.now();
-    if (Date.now() - S.zeroSince < 2500) {
-      setConn('已连接（自动补线中…）', true);
+    // 只有"曾经连上过之后又断"才给 2.5 秒自愈窗口；首次连接中要如实显示
+    if (!S.hadUp) {
+      setConn('正在连接中继…（点这里看诊断）', false);
     } else {
-      setConn('自动重连中…（点这里看诊断）', false);
+      if (!S.zeroSince) S.zeroSince = Date.now();
+      if (Date.now() - S.zeroSince < 2500) setConn('已连接（自动补线中…）', true);
+      else setConn('自动重连中…（点这里看诊断）', false);
     }
   } else {
+    S.hadUp = true;
     S.zeroSince = 0;
     if (up === S.links.length) setConn('已连接（端点 ' + up + '/' + S.links.length + '）', true);
     // 只掉了一部分端点：不影响收发，显示为正常状态，避免吓人
     else setConn('已连接（端点 ' + up + '/' + S.links.length + '·自动补线中）', true);
+    if (S.queue && S.queue.length) setConn('已连接（端点 ' + up + '/' + S.links.length + '·补发中 ' + S.queue.length + '）', true);
   }
   if (S.diagOpen) renderDiag();
 }
@@ -2140,16 +2149,21 @@ function connectAll() {
 
 function connectOne(L) {
   if (!S.code) return;
+  // 已有连接先回收：否则重复调用会留下两个同 clientId 的连接，互相踢下线形成重连风暴
+  if (L.client) {
+    try { L.client.end(true); } catch (e) {}
+    L.client = null;
+  }
   L.attempts = (L.attempts || 0) + 1;
   const client = mqtt.connect(L.url, {
     // pid 标识身份，session 区分页面实例：同一账号开两个标签不会互相踢下线
     clientId: 'td2_' + (S.pid || uid()) + '_' + S.session + '_' + L.idx,
-    keepalive: 30,          // 手机端 30s 一次心跳，后台被冻结时也能较快恢复
+    keepalive: 15,          // 15s 心跳：断线后 broker 发"离线遗嘱"更快（约 22s 内），也更快发现假死链路
     // 保留会话（clean=false）：断线期间 broker 会把错过的 QoS1 消息替我们存着，
     // 重连后补发。手机网络频繁掉线时，这是"消息不丢"的关键。
     clean: false,
-    reconnectPeriod: 1500,   // 断线后 1.5s 重连，手机上恢复更快
-    connectTimeout: 15000,
+    reconnectPeriod: 800,    // 断线后 0.8s 重连：手机上恢复更快
+    connectTimeout: 10000,
     reschedulePings: true,
     resubscribe: false,      // 会话持久化，重连不必重复订阅
     queueQoSZero: true,
@@ -2175,9 +2189,15 @@ function connectOne(L) {
     publishPresence('1');
     if (S.role === 'host') publishState();
     else if (S.role === 'guest') publishHello();
+    flushQueue();   // 断线期间暂存的操作，一连上就补发
   });
 
-  client.on('close', () => { L.connected = false; updateConnUI(); });
+  client.on('close', () => {
+    L.connected = false;
+    updateConnUI();
+    // 注意：这里不再主动重建。mqtt.js 自带 reconnectPeriod 重连，
+    // 主动重建会与它互相触发（拆掉刚建好的连接），形成重连活锁。
+  });
   client.on('offline', () => { L.connected = false; updateConnUI(); });
   client.on('error', (e) => {
     L.connected = false;
@@ -2204,7 +2224,7 @@ function publishAll(topic, payload, opts) {
   return sent;
 }
 
-/** 假死连接看门狗：链路"表面连着"但长时间收不到包，就主动重连 */
+/** 假死连接看门狗：缺连接就补建、假死就重建（每 2 秒一次，保证断线后尽快恢复） */
 let watchdogTimer = null;
 function startWatchdog() {
   if (watchdogTimer) clearInterval(watchdogTimer);
@@ -2212,15 +2232,16 @@ function startWatchdog() {
     if (!S.code) return;
     const now = Date.now();
     S.links.forEach((L) => {
-      if (!L.client) return;
+      // 连接对象不在了（被踢/被回收）：立刻补建，不等用户手动点
+      if (!L.client) { connectOne(L); return; }
       if (L.connected && L.lastRx && now - L.lastRx > 75000) {
         L.connected = false;
         L.lastErr = '75s 无数据（假死）';
         try { L.client.end(true); } catch (e) {}
         L.client = null;
         updateConnUI();
+        connectOne(L);
       }
-      if (!L.client) connectOne(L);
     });
     // 进来 20 秒一个端点都没连上：说明这台网络把公共 MQTT 端口都挡住了
     if (now - (S.enterAt || 0) > 20000 && !S.links.some((L) => L.connected) && !S.blockedWarned) {
@@ -2230,10 +2251,14 @@ function startWatchdog() {
       S.connErrDetail = errs;
       if (S.diagOpen) renderDiag();
     }
-  }, 10000);
+    // 每 2 秒重算一次在线状态：对方超时没消息就及时显示"已离线"，不用等下一次心跳
+    refreshPresenceUI();
+  }, 2000);
 }
 
-const PRESENCE_TTL = 60000;
+// 在线状态超时：对方每 10 秒报到一次，超过 25 秒没有任何消息就判离线。
+// 不单靠 broker 的"离线遗嘱"——那个受 keepalive 影响，实测可能拖到 30 秒以上。
+const PRESENCE_TTL = 25000;
 function presenceOnline(id) {
   const p = S.presence[id];
   if (!p || !p.v) return false;
@@ -2307,9 +2332,31 @@ function publishHello() {
 
 function publishAct(action) {
   if (!S.code) return;
-  const sent = publishAll(t(S.code, 'act'),
-    JSON.stringify({ id: S.pid, action, n: uid() }), { qos: 1 });
-  if (!sent) toast('中继未连接，正在重连…');
+  // nonce 只生成一次：补发时保持同一个 n，房主按 n 去重，不会重复生效
+  const payload = JSON.stringify({ id: S.pid, action, n: uid() });
+  const sent = publishAll(t(S.code, 'act'), payload, { qos: 1 });
+  if (!sent) {
+    if (S.queue.length >= 30) S.queue.shift();
+    S.queue.push({ topic: t(S.code, 'act'), payload, at: Date.now() });
+    toast('中继暂断，操作已暂存，连上后自动发送');
+    updateConnUI();
+  }
+}
+
+/** 中继恢复后，把断线期间暂存的操作按顺序补发出去 */
+function flushQueue() {
+  if (!S.queue.length || !S.code) return;
+  let n = 0;
+  while (S.queue.length) {
+    const item = S.queue[0];
+    if (!publishAll(item.topic, item.payload, { qos: 1 })) break;
+    S.queue.shift();
+    n++;
+  }
+  if (n) {
+    toast('已补发 ' + n + ' 条暂存操作');
+    updateConnUI();
+  }
 }
 
 function onMessage(topic, payload) {
@@ -2350,6 +2397,9 @@ function onMessage(topic, payload) {
   if (seg === 'act') {
     if (S.role !== 'host' || !S.room) return;
     if (!S.room.players.some((p) => p.id === data.id)) return;
+    // 能收到这条消息，就说明他此刻在线：刷新其在线状态，
+    // 避免"刚重连补发的操作"因为旧的离线遗嘱而被拒绝
+    S.presence[data.id] = { v: 1, ts: Date.now() };
     // QoS1 可能重复投递，用 nonce 去重，避免同一条聊天被记两次
     if (data.n) {
       S.seenActs = S.seenActs || {};
@@ -2438,15 +2488,17 @@ function nameOf(id) {
 }
 
 function act(type, extra) {
-  if (!isConnected()) { toast('中继未连接，正在重连…'); return; }
   if (S.role === 'host') {
+    // 房主本地就是权威：中继断开也照常生效，重连后 publishState 会自动补同步
     if (!S.room) return;
     const res = reduce(S.room, S.pid, Object.assign({ type }, extra || {}), presenceWithSelf());
     if (!res.ok) { toast(res.error); return; }
+    if (!isConnected()) toast('中继断开，已在本机生效，恢复后自动同步给对方');
     publishState();
-  } else {
-    publishAct(Object.assign({ type }, extra || {}));
+    return;
   }
+  // 客人：中继不通时先排队，连上后自动补发（否则骰子这类一次性动作会永久丢失）
+  publishAct(Object.assign({ type }, extra || {}));
 }
 
 function render() {
@@ -2488,7 +2540,9 @@ function render() {
   if (focusId === 'chatInput') S.chatDraft = document.activeElement.value;
   if (focusId === 'customInput') S.customDraft = document.activeElement.value;
   const chatNode = $('#chatList');
-  S.atBottom = !chatNode || (chatNode.scrollHeight - chatNode.scrollTop - chatNode.clientHeight < 40);
+  // 记住原来的滚动位置：整块 DOM 会重建，不记录的话每来一条消息都会被拽走
+  const prevTop = chatNode ? chatNode.scrollTop : 0;
+  S.atBottom = !chatNode || (chatNode.scrollHeight - prevTop - chatNode.clientHeight < 40);
 
   stage.innerHTML = '';
   viewForPhase(snap).forEach((n) => stage.appendChild(n));
@@ -2501,7 +2555,15 @@ function render() {
   if (focusId === 'chatInput' && chatInput) focusEnd(chatInput);
   if (focusId === 'customInput' && customInput) focusEnd(customInput);
   const list = $('#chatList');
-  if (list && S.atBottom) list.scrollTop = list.scrollHeight;
+  if (list) {
+    if (S.atBottom) {
+      // 本来就在底部：贴住底部（instant，不做平滑动画），新消息从底部往上顶
+      list.scrollTop = list.scrollHeight;
+    } else {
+      // 正在往上翻阅：完全不动，别把人拽回去
+      list.scrollTop = Math.min(prevTop, Math.max(0, list.scrollHeight - list.clientHeight));
+    }
+  }
 }
 
 function focusEnd(node) {
@@ -2996,6 +3058,7 @@ function leaveToHome(msg) {
   S.room = null;
   S.presence = {};
   S.seenActs = {};
+  S.queue = [];
   $('#room').classList.add('hidden');
   $('#home').classList.remove('hidden');
   updateConnUI();
@@ -3031,6 +3094,7 @@ function startHeartbeat() {
     hbTick++;
     if (isConnected()) {
       publishPresence('1');
+      flushQueue();   // 兜底：万一连上那一刻补发失败，10s 内再试
       // 房主定期重发权威状态：偶发丢一条也不至于永久不同步
       if (S.role === 'host' && S.room && S.room.players.length === 2) publishState();
       // 客人定期报到：房主重连/漏收 hello 时能自愈
@@ -3400,9 +3464,23 @@ function bindAll() {
 }
 
 /** 把超过 idleMs 没收到数据的链路当成死的，全部重建或补线 */
+let reviveTimer = null;
+function scheduleRevive(delay) {
+  if (reviveTimer) return;      // 同一时刻只安排一次，防止互相触发
+  reviveTimer = setTimeout(() => {
+    reviveTimer = null;
+    if (!S.code) return;
+    if (!S.links.every((x) => !x.connected)) return;
+    reviveLinks(0);
+  }, delay);
+}
+
 function reviveLinks(idleMs) {
   if (!S.code) return;
+  // 节流：距上次整体重建不足 1.5 秒就跳过，避免"拆了又建"的活锁
   const now = Date.now();
+  if (S.lastReviveAt && now - S.lastReviveAt < 1500) return;
+  S.lastReviveAt = now;
   const stale = S.links.filter((L) => !L.connected || !L.lastRx || now - L.lastRx > idleMs);
   if (stale.length === S.links.length) {
     S.links.forEach((L) => { if (L.client) { try { L.client.end(true); } catch (e) {} } L.client = null; L.connected = false; });
